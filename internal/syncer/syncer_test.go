@@ -14,6 +14,7 @@ import (
 )
 
 type fakeAPI struct {
+	courses       []canvas.Course
 	file          canvas.File
 	fileBody      string
 	pageBody      string
@@ -25,9 +26,17 @@ type fakeAPI struct {
 
 func (f *fakeAPI) BaseURL() string { return "https://canvas.example" }
 func (f *fakeAPI) Courses(context.Context) ([]canvas.Course, error) {
+	if f.courses != nil {
+		return f.courses, nil
+	}
 	return []canvas.Course{{ID: 7, Name: "Algorithms"}}, nil
 }
-func (f *fakeAPI) Course(context.Context, int64) (canvas.Course, error) {
+func (f *fakeAPI) Course(_ context.Context, id int64) (canvas.Course, error) {
+	for _, course := range f.courses {
+		if course.ID == id {
+			return course, nil
+		}
+	}
 	return canvas.Course{ID: 7, Name: "Algorithms"}, nil
 }
 func (f *fakeAPI) Modules(context.Context, int64) ([]canvas.Module, error) {
@@ -140,5 +149,103 @@ func TestSyncPrunesRemovedAssets(t *testing.T) {
 	}
 	if stats.Removed != 2 {
 		t.Fatalf("removed = %d, want 2", stats.Removed)
+	}
+}
+
+func TestSelectCoursesIncludesOrExcludesByID(t *testing.T) {
+	api := &fakeAPI{courses: []canvas.Course{{ID: 39010, Name: "Interfaces"}, {ID: 42, Name: "Algorithms"}}}
+	var log bytes.Buffer
+	runner, err := New(api, t.TempDir(), filepath.Join(t.TempDir(), "manifest.json"), &log)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	included, err := runner.selectCourses(context.Background(), CourseFilter{Include: []int64{39010}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(included) != 1 || included[0].ID != 39010 {
+		t.Fatalf("included courses = %#v", included)
+	}
+
+	excluded, err := runner.selectCourses(context.Background(), CourseFilter{Exclude: []int64{39010}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(excluded) != 1 || excluded[0].ID != 42 {
+		t.Fatalf("courses after exclusion = %#v", excluded)
+	}
+	if !strings.Contains(log.String(), "Skipping excluded course Interfaces (39010)") {
+		t.Fatalf("missing exclusion log: %q", log.String())
+	}
+
+	if _, err := runner.selectCourses(context.Background(), CourseFilter{Include: []int64{1}, Exclude: []int64{2}}); err == nil {
+		t.Fatal("expected mutually exclusive filter error")
+	}
+}
+
+func TestPruneFilteredCoursesRemovesOnlyFilteredAssets(t *testing.T) {
+	output := t.TempDir()
+	api := &fakeAPI{}
+	runner, err := New(api, output, filepath.Join(t.TempDir(), "manifest.json"), io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keepPath := filepath.Join("courses", "keep.md")
+	removePath := filepath.Join("courses", "remove.md")
+	for _, relative := range []string{keepPath, removePath} {
+		absolute := filepath.Join(output, relative)
+		if err := os.MkdirAll(filepath.Dir(absolute), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(absolute, []byte(relative), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runner.manifest.Assets["keep"] = &Asset{CourseID: 39010, Path: keepPath}
+	runner.manifest.Assets["remove"] = &Asset{CourseID: 42, Path: removePath}
+
+	if err := runner.pruneFilteredCourses(CourseFilter{Include: []int64{39010}, Prune: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(output, keepPath)); err != nil {
+		t.Fatalf("whitelisted asset was removed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(output, removePath)); !os.IsNotExist(err) {
+		t.Fatalf("filtered asset still exists: %v", err)
+	}
+	if runner.stats.Removed != 1 || runner.manifest.Assets["remove"] != nil {
+		t.Fatalf("unexpected prune result: stats=%+v assets=%v", runner.stats, runner.manifest.Assets)
+	}
+}
+
+func TestPruneFilteredCoursesBlacklist(t *testing.T) {
+	output := t.TempDir()
+	runner, err := New(&fakeAPI{}, output, filepath.Join(t.TempDir(), "manifest.json"), io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	excludedPath := filepath.Join("courses", "excluded.md")
+	allowedPath := filepath.Join("courses", "allowed.md")
+	for _, relative := range []string{excludedPath, allowedPath} {
+		absolute := filepath.Join(output, relative)
+		if err := os.MkdirAll(filepath.Dir(absolute), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(absolute, []byte(relative), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runner.manifest.Assets["excluded"] = &Asset{CourseID: 39010, Path: excludedPath}
+	runner.manifest.Assets["allowed"] = &Asset{CourseID: 42, Path: allowedPath}
+
+	if err := runner.pruneFilteredCourses(CourseFilter{Exclude: []int64{39010}, Prune: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(output, excludedPath)); !os.IsNotExist(err) {
+		t.Fatalf("blacklisted asset still exists: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(output, allowedPath)); err != nil {
+		t.Fatalf("allowed asset was removed: %v", err)
 	}
 }

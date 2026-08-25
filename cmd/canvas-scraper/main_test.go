@@ -23,6 +23,54 @@ func TestParseCourses(t *testing.T) {
 	}
 }
 
+func TestCourseFilterFromFlags(t *testing.T) {
+	tests := []struct {
+		name      string
+		legacy    string
+		include   string
+		exclude   string
+		legacySet bool
+		wantIn    []int64
+		wantOut   []int64
+		wantPrune bool
+		wantErr   bool
+	}{
+		{name: "default all", legacy: "all"},
+		{name: "legacy selection", legacy: "12,34", legacySet: true, wantIn: []int64{12, 34}},
+		{name: "whitelist", legacy: "all", include: "39010, 42", wantIn: []int64{39010, 42}, wantPrune: true},
+		{name: "blacklist", legacy: "all", exclude: "39010", wantOut: []int64{39010}, wantPrune: true},
+		{name: "conflict", legacy: "12", include: "34", legacySet: true, wantErr: true},
+		{name: "both filters", legacy: "all", include: "12", exclude: "34", wantErr: true},
+		{name: "all not an id", legacy: "all", include: "all", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			filter, err := courseFilterFromFlags(tt.legacy, tt.include, tt.exclude, tt.legacySet)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("error = %v", err)
+			}
+			if tt.wantErr {
+				return
+			}
+			if !equalIDs(filter.Include, tt.wantIn) || !equalIDs(filter.Exclude, tt.wantOut) || filter.Prune != tt.wantPrune {
+				t.Fatalf("filter = %+v", filter)
+			}
+		})
+	}
+}
+
+func equalIDs(a, b []int64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func TestResolveTokenUsesImportedXDGToken(t *testing.T) {
 	config := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", config)

@@ -28,7 +28,7 @@ Usage:
   canvas-scraper auth import
   canvas-scraper auth status
   canvas-scraper auth path
-  canvas-scraper sync --url URL --output DIR [--courses all|ID,ID]
+  canvas-scraper sync --url URL --output DIR [--include-courses ID,ID | --exclude-courses ID,ID]
   canvas-scraper diff --output DIR [--from REV] [--to REV]
   canvas-scraper log --output DIR [--max 20]
   canvas-scraper status --output DIR
@@ -120,6 +120,8 @@ func runSync(args []string, stdout, stderr io.Writer) error {
 	urlFlag := fs.String("url", "", "Canvas instance URL")
 	output := fs.String("output", "", "export directory")
 	coursesFlag := fs.String("courses", "all", "all or comma-separated course IDs")
+	includeCourses := fs.String("include-courses", "", "whitelist: sync only these comma-separated course IDs")
+	excludeCourses := fs.String("exclude-courses", "", "blacklist: sync all courses except these comma-separated IDs")
 	tokenFlag := fs.String("token", "", "Canvas API token")
 	tokenFile := fs.String("token-file", "", "path to a file containing the Canvas API token")
 	timeout := fs.Duration("timeout", 5*time.Minute, "HTTP request timeout")
@@ -136,7 +138,13 @@ func runSync(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	courseIDs, err := parseCourses(*coursesFlag)
+	legacyCoursesSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "courses" {
+			legacyCoursesSet = true
+		}
+	})
+	courseFilter, err := courseFilterFromFlags(*coursesFlag, *includeCourses, *excludeCourses, legacyCoursesSet)
 	if err != nil {
 		return err
 	}
@@ -154,7 +162,7 @@ func runSync(args []string, stdout, stderr io.Writer) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	stats, err := runner.Run(ctx, courseIDs)
+	stats, err := runner.RunFiltered(ctx, courseFilter)
 	if err != nil {
 		return err
 	}
@@ -267,9 +275,16 @@ func resolveToken(direct, path string) (string, error) {
 }
 
 func parseCourses(value string) ([]int64, error) {
+	return parseCourseIDs(value, true)
+}
+
+func parseCourseIDs(value string, allowAll bool) ([]int64, error) {
 	value = strings.TrimSpace(value)
-	if value == "" || strings.EqualFold(value, "all") {
+	if allowAll && (value == "" || strings.EqualFold(value, "all")) {
 		return nil, nil
+	}
+	if value == "" || strings.EqualFold(value, "all") {
+		return nil, errors.New("course filter requires one or more numeric course IDs")
 	}
 	parts := strings.Split(value, ",")
 	ids := make([]int64, 0, len(parts))
@@ -285,6 +300,34 @@ func parseCourses(value string) ([]int64, error) {
 		}
 	}
 	return ids, nil
+}
+
+func courseFilterFromFlags(legacy, include, exclude string, legacySet bool) (syncer.CourseFilter, error) {
+	include = strings.TrimSpace(include)
+	exclude = strings.TrimSpace(exclude)
+	selectors := 0
+	if legacySet {
+		selectors++
+	}
+	if include != "" {
+		selectors++
+	}
+	if exclude != "" {
+		selectors++
+	}
+	if selectors > 1 {
+		return syncer.CourseFilter{}, errors.New("use only one of --courses, --include-courses, or --exclude-courses")
+	}
+	if include != "" {
+		ids, err := parseCourseIDs(include, false)
+		return syncer.CourseFilter{Include: ids, Prune: true}, err
+	}
+	if exclude != "" {
+		ids, err := parseCourseIDs(exclude, false)
+		return syncer.CourseFilter{Exclude: ids, Prune: true}, err
+	}
+	ids, err := parseCourses(legacy)
+	return syncer.CourseFilter{Include: ids}, err
 }
 
 func shellQuote(value string) string {

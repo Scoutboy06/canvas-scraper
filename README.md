@@ -100,10 +100,36 @@ Export selected courses:
 ./canvas-scraper sync \
   --url https://canvas.example.edu \
   --output ./canvas-export \
-  --courses 1234,5678
+  --include-courses 1234,5678
 ```
 
 The first run initializes `canvas-export/.git` and creates an initial commit. Later runs create a commit only when exported content changes.
+
+## Course filtering
+
+Course filters use the numeric Canvas course ID. For example, the course displayed as `39010 — DAT216 / DIT091 Design och konstruktion av grafiska gränssnitt` has ID `39010`.
+
+Use a whitelist to export only specific courses:
+
+```sh
+./canvas-scraper sync \
+  --url https://canvas.example.edu \
+  --output ./canvas-export \
+  --include-courses 39010,39011
+```
+
+Use a blacklist to export every visible course except specific courses:
+
+```sh
+./canvas-scraper sync \
+  --url https://canvas.example.edu \
+  --output ./canvas-export \
+  --exclude-courses 39010,39011
+```
+
+`--include-courses` and `--exclude-courses` are mutually exclusive. When either filter is used, content from previously exported courses outside the filter is removed from the current export after a successful sync. Those deletions are committed to the export's internal Git repository and can be inspected or recovered from history.
+
+The original `--courses all|ID,ID` option remains supported for compatibility. A numeric `--courses` list syncs only those courses but does not remove other previously exported courses; use `--include-courses` when you want a strict whitelist.
 
 ## Inspect changes
 

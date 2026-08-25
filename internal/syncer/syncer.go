@@ -46,6 +46,12 @@ type Stats struct {
 	Warnings   int
 }
 
+type CourseFilter struct {
+	Include []int64
+	Exclude []int64
+	Prune   bool
+}
+
 type Runner struct {
 	client    API
 	output    string
@@ -79,7 +85,11 @@ func New(client API, output, manifestPath string, log io.Writer) (*Runner, error
 }
 
 func (r *Runner) Run(ctx context.Context, courseIDs []int64) (Stats, error) {
-	courses, err := r.selectCourses(ctx, courseIDs)
+	return r.RunFiltered(ctx, CourseFilter{Include: courseIDs})
+}
+
+func (r *Runner) RunFiltered(ctx context.Context, filter CourseFilter) (Stats, error) {
+	courses, err := r.selectCourses(ctx, filter)
 	if err != nil {
 		return r.stats, err
 	}
@@ -99,25 +109,77 @@ func (r *Runner) Run(ctx context.Context, courseIDs []int64) (Stats, error) {
 			return r.stats, err
 		}
 	}
+	if filter.Prune {
+		if err := r.pruneFilteredCourses(filter); err != nil {
+			_ = r.manifest.Save()
+			return r.stats, err
+		}
+	}
 	if err := r.manifest.Save(); err != nil {
 		return r.stats, err
 	}
 	return r.stats, nil
 }
 
-func (r *Runner) selectCourses(ctx context.Context, ids []int64) ([]canvas.Course, error) {
-	if len(ids) == 0 {
-		return r.client.Courses(ctx)
+func (r *Runner) selectCourses(ctx context.Context, filter CourseFilter) ([]canvas.Course, error) {
+	if len(filter.Include) > 0 && len(filter.Exclude) > 0 {
+		return nil, fmt.Errorf("course include and exclude filters are mutually exclusive")
 	}
-	courses := make([]canvas.Course, 0, len(ids))
-	for _, id := range ids {
-		course, err := r.client.Course(ctx, id)
-		if err != nil {
-			return nil, fmt.Errorf("get course %d: %w", id, err)
+	if len(filter.Include) > 0 {
+		courses := make([]canvas.Course, 0, len(filter.Include))
+		for _, id := range filter.Include {
+			course, err := r.client.Course(ctx, id)
+			if err != nil {
+				return nil, fmt.Errorf("get course %d: %w", id, err)
+			}
+			courses = append(courses, course)
 		}
-		courses = append(courses, course)
+		return courses, nil
 	}
-	return courses, nil
+	courses, err := r.client.Courses(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(filter.Exclude) == 0 {
+		return courses, nil
+	}
+	excluded := idSet(filter.Exclude)
+	selected := make([]canvas.Course, 0, len(courses))
+	for _, course := range courses {
+		if excluded[course.ID] {
+			fmt.Fprintf(r.log, "Skipping excluded course %s (%d)\n", course.Name, course.ID)
+			continue
+		}
+		selected = append(selected, course)
+	}
+	return selected, nil
+}
+
+func (r *Runner) pruneFilteredCourses(filter CourseFilter) error {
+	include := idSet(filter.Include)
+	exclude := idSet(filter.Exclude)
+	for key, asset := range r.manifest.Assets {
+		filtered := len(include) > 0 && !include[asset.CourseID]
+		filtered = filtered || exclude[asset.CourseID]
+		if !filtered {
+			continue
+		}
+		if err := r.removeRelative(asset.Path); err != nil {
+			return err
+		}
+		delete(r.manifest.Assets, key)
+		r.stats.Removed++
+		fmt.Fprintf(r.log, "  Removed filtered course content %s\n", asset.Path)
+	}
+	return nil
+}
+
+func idSet(ids []int64) map[int64]bool {
+	set := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		set[id] = true
+	}
+	return set
 }
 
 func (r *Runner) syncCourse(ctx context.Context, course canvas.Course) error {
